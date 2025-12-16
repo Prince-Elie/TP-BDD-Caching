@@ -1,62 +1,55 @@
+// Importation des bibliothèques nécessaires
 const express = require('express');
 const { Pool } = require('pg');
 const redis = require('redis');
 
+// Création de l'application Express
 const app = express();
 app.use(express.json());
 
-// Configuration PostgreSQL Primary (pour les écritures via HAProxy)
-const primaryPool = new Pool({
-  host: process.env.DB_PRIMARY_HOST || 'haproxy',
-  port: process.env.DB_PRIMARY_PORT || 5432,
-  user: process.env.DB_USER || 'app',
-  password: process.env.DB_PASSWORD || 'app_pwd',
-  database: process.env.DB_NAME || 'appdb',
+// Connexion à la base de données PRIMARY (pour écrire)
+const primaryDB = new Pool({
+  host: 'haproxy',
+  port: 5432,
+  user: 'app',
+  password: 'app_pwd',
+  database: 'appdb',
 });
 
-// Configuration PostgreSQL Replica (pour les lectures)
-const replicaPool = new Pool({
-  host: process.env.DB_REPLICA_HOST || 'db-replica',
-  port: process.env.DB_REPLICA_PORT || 5432,
-  user: process.env.DB_USER || 'app',
-  password: process.env.DB_PASSWORD || 'app_pwd',
-  database: process.env.DB_NAME || 'appdb',
+// Connexion à la base de données REPLICA (pour lire)
+const replicaDB = new Pool({
+  host: 'db-replica',
+  port: 5432,
+  user: 'app',
+  password: 'app_pwd',
+  database: 'appdb',
 });
 
-// Configuration Redis
-let redisClient;
-let redisAvailable = true;
+// Connexion à Redis pour le cache
+let cache;
 
-(async () => {
+// Fonction pour se connecter à Redis
+async function connectRedis() {
   try {
-    redisClient = redis.createClient({
+    cache = redis.createClient({
       socket: {
-        host: process.env.REDIS_HOST || 'redis',
-        port: process.env.REDIS_PORT || 6379,
+        host: 'redis',
+        port: 6379
       }
     });
-
-    redisClient.on('error', (err) => {
-      console.error('Redis Client Error:', err);
-      redisAvailable = false;
-    });
-
-    redisClient.on('connect', () => {
-      console.log('✅ Connected to Redis');
-      redisAvailable = true;
-    });
-
-    await redisClient.connect();
+    await cache.connect();
+    console.log('Redis connecté');
   } catch (err) {
-    console.error('Failed to connect to Redis:', err);
-    redisAvailable = false;
+    console.log('Erreur Redis:', err);
   }
-})();
+}
 
-// Initialisation de la base de données
-const initDB = async () => {
+connectRedis();
+
+// Créer la table products si elle n'existe pas
+async function createTable() {
   try {
-    await primaryPool.query(`
+    await primaryDB.query(`
       CREATE TABLE IF NOT EXISTS products (
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
@@ -64,245 +57,145 @@ const initDB = async () => {
         updated_at TIMESTAMP DEFAULT NOW()
       )
     `);
-    console.log('✅ Table products created/verified');
+    console.log('Table products créée');
   } catch (err) {
-    console.error('Error creating table:', err);
+    console.log('Erreur création table:', err);
   }
-};
+}
 
-// Health check
+// Route de test
 app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    redis: redisAvailable ? 'connected' : 'disconnected',
-    timestamp: new Date().toISOString()
-  });
+  res.json({ status: 'ok' });
 });
 
-// GET /products - Liste tous les produits (lecture depuis replica)
+// GET tous les produits
 app.get('/products', async (req, res) => {
   try {
-    // Tentative de lecture depuis replica, fallback vers primary si erreur
-    let result;
-    try {
-      result = await replicaPool.query('SELECT * FROM products ORDER BY id');
-      console.log('📖 Read from REPLICA');
-    } catch (err) {
-      console.warn('⚠️ Replica unavailable, fallback to PRIMARY');
-      result = await primaryPool.query('SELECT * FROM products ORDER BY id');
-      console.log('📖 Read from PRIMARY (fallback)');
-    }
+    // On lit depuis la replica
+    const result = await replicaDB.query('SELECT * FROM products');
+    console.log('Lecture depuis REPLICA');
     
     res.json({
-      count: result.rows.length,
       products: result.rows
     });
   } catch (err) {
-    console.error('Error fetching products:', err);
-    res.status(500).json({ error: 'Database error', details: err.message });
+    console.log('Erreur:', err);
+    res.status(500).json({ error: 'Erreur base de données' });
   }
 });
 
-// GET /products/:id - Récupère un produit (avec cache Redis)
+// GET un produit par ID (avec cache)
 app.get('/products/:id', async (req, res) => {
-  const { id } = req.params;
-  const cacheKey = `product:${id}`;
+  const id = req.params.id;
   
   try {
-    // 1. Essayer de lire depuis le cache Redis
-    if (redisAvailable) {
-      try {
-        const cached = await redisClient.get(cacheKey);
-        if (cached) {
-          console.log(`🎯 CACHE HIT for product:${id}`);
-          return res.json({
-            source: 'cache',
-            product: JSON.parse(cached)
-          });
-        }
-        console.log(`❌ CACHE MISS for product:${id}`);
-      } catch (err) {
-        console.error('Redis error:', err);
-        redisAvailable = false;
-      }
+    // 1. Regarder dans le cache Redis
+    const cacheKey = 'product:' + id;
+    let cachedProduct = await cache.get(cacheKey);
+    
+    if (cachedProduct) {
+      // Si trouvé dans le cache
+      console.log('CACHE HIT');
+      return res.json({
+        source: 'cache',
+        product: JSON.parse(cachedProduct)
+      });
     }
-
-    // 2. Si pas dans le cache, lire depuis la replica
-    let result;
-    try {
-      result = await replicaPool.query('SELECT * FROM products WHERE id = $1', [id]);
-      console.log('📖 Read from REPLICA');
-    } catch (err) {
-      console.warn('⚠️ Replica unavailable, fallback to PRIMARY');
-      result = await primaryPool.query('SELECT * FROM products WHERE id = $1', [id]);
-      console.log('📖 Read from PRIMARY (fallback)');
-    }
-
+    
+    // 2. Pas dans le cache, on va chercher en base
+    console.log('CACHE MISS');
+    const result = await replicaDB.query('SELECT * FROM products WHERE id = $1', [id]);
+    
     if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Product not found' });
+      return res.status(404).json({ error: 'Produit non trouvé' });
     }
-
+    
     const product = result.rows[0];
-
-    // 3. Mettre en cache (TTL: 60 secondes)
-    if (redisAvailable) {
-      try {
-        await redisClient.setEx(cacheKey, 60, JSON.stringify(product));
-        console.log(`💾 Cached product:${id} with TTL 60s`);
-      } catch (err) {
-        console.error('Redis cache error:', err);
-      }
-    }
-
+    
+    // 3. On met dans le cache pour la prochaine fois (60 secondes)
+    await cache.setEx(cacheKey, 60, JSON.stringify(product));
+    console.log('Mis en cache');
+    
     res.json({
       source: 'database',
       product: product
     });
   } catch (err) {
-    console.error('Error fetching product:', err);
-    res.status(500).json({ error: 'Database error', details: err.message });
+    console.log('Erreur:', err);
+    res.status(500).json({ error: 'Erreur' });
   }
 });
 
-// POST /products - Crée un nouveau produit (écriture sur primary)
+// POST créer un nouveau produit
 app.post('/products', async (req, res) => {
-  const { name, price_cents } = req.body;
+  const name = req.body.name;
+  const price_cents = req.body.price_cents;
 
   if (!name || !price_cents) {
-    return res.status(400).json({ error: 'name and price_cents are required' });
+    return res.status(400).json({ error: 'Il manque des infos' });
   }
 
   try {
-    const result = await primaryPool.query(
+    // On écrit sur le PRIMARY
+    const result = await primaryDB.query(
       'INSERT INTO products (name, price_cents) VALUES ($1, $2) RETURNING *',
       [name, price_cents]
     );
-    console.log('✏️ Write to PRIMARY');
+    console.log('Écriture sur PRIMARY');
     
-    res.status(201).json({
-      message: 'Product created',
+    res.json({
+      message: 'Produit créé',
       product: result.rows[0]
     });
   } catch (err) {
-    console.error('Error creating product:', err);
-    res.status(500).json({ error: 'Database error', details: err.message });
+    console.log('Erreur:', err);
+    res.status(500).json({ error: 'Erreur' });
   }
 });
 
-// PUT /products/:id - Met à jour un produit (écriture sur primary + invalidation cache)
+// PUT modifier un produit
 app.put('/products/:id', async (req, res) => {
-  const { id } = req.params;
-  const { name, price_cents } = req.body;
-
-  if (!name && !price_cents) {
-    return res.status(400).json({ error: 'At least one field (name or price_cents) is required' });
-  }
+  const id = req.params.id;
+  const name = req.body.name;
+  const price_cents = req.body.price_cents;
 
   try {
-    // Construire la requête UPDATE dynamiquement
-    const updates = [];
-    const values = [];
-    let paramCount = 1;
-
-    if (name) {
-      updates.push(`name = $${paramCount++}`);
-      values.push(name);
-    }
-    if (price_cents) {
-      updates.push(`price_cents = $${paramCount++}`);
-      values.push(price_cents);
-    }
-    
-    updates.push(`updated_at = NOW()`);
-    values.push(id);
-
-    const query = `UPDATE products SET ${updates.join(', ')} WHERE id = $${paramCount} RETURNING *`;
-    
-    const result = await primaryPool.query(query, values);
-    console.log('✏️ Update on PRIMARY');
+    // On met à jour sur le PRIMARY
+    const result = await primaryDB.query(
+      'UPDATE products SET name = $1, price_cents = $2, updated_at = NOW() WHERE id = $3 RETURNING *',
+      [name, price_cents, id]
+    );
+    console.log('Modification sur PRIMARY');
 
     if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Product not found' });
+      return res.status(404).json({ error: 'Produit non trouvé' });
     }
 
-    // Invalidation du cache Redis
-    if (redisAvailable) {
-      try {
-        const cacheKey = `product:${id}`;
-        await redisClient.del(cacheKey);
-        console.log(`🗑️ Cache invalidated for product:${id}`);
-      } catch (err) {
-        console.error('Redis invalidation error:', err);
-      }
-    }
+    // Important: on supprime du cache
+    const cacheKey = 'product:' + id;
+    await cache.del(cacheKey);
+    console.log('Cache supprimé');
 
     res.json({
-      message: 'Product updated',
+      message: 'Produit modifié',
       product: result.rows[0]
     });
   } catch (err) {
-    console.error('Error updating product:', err);
-    res.status(500).json({ error: 'Database error', details: err.message });
+    console.log('Erreur:', err);
+    res.status(500).json({ error: 'Erreur' });
   }
 });
 
-// DELETE /products/:id - Supprime un produit (écriture sur primary + invalidation cache)
-app.delete('/products/:id', async (req, res) => {
-  const { id } = req.params;
-
-  try {
-    const result = await primaryPool.query('DELETE FROM products WHERE id = $1 RETURNING *', [id]);
-    console.log('✏️ Delete on PRIMARY');
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Product not found' });
-    }
-
-    // Invalidation du cache Redis
-    if (redisAvailable) {
-      try {
-        const cacheKey = `product:${id}`;
-        await redisClient.del(cacheKey);
-        console.log(`🗑️ Cache invalidated for product:${id}`);
-      } catch (err) {
-        console.error('Redis invalidation error:', err);
-      }
-    }
-
-    res.json({
-      message: 'Product deleted',
-      product: result.rows[0]
+// Démarrer le serveur
+async function start() {
+  // Attendre que les bases soient prêtes
+  setTimeout(async () => {
+    await createTable();
+    
+    app.listen(3000, () => {
+      console.log('Serveur démarré sur le port 3000');
     });
-  } catch (err) {
-    console.error('Error deleting product:', err);
-    res.status(500).json({ error: 'Database error', details: err.message });
-  }
-});
+  }, 5000);
+}
 
-// Démarrage du serveur
-const PORT = process.env.PORT || 3000;
-
-const startServer = async () => {
-  // Attendre un peu que la DB soit prête
-  await new Promise(resolve => setTimeout(resolve, 5000));
-  
-  await initDB();
-  
-  app.listen(PORT, () => {
-    console.log(`🚀 API listening on port ${PORT}`);
-    console.log(`📊 Primary DB: ${process.env.DB_PRIMARY_HOST}:${process.env.DB_PRIMARY_PORT}`);
-    console.log(`📖 Replica DB: ${process.env.DB_REPLICA_HOST}:${process.env.DB_REPLICA_PORT}`);
-    console.log(`🔴 Redis: ${process.env.REDIS_HOST}:${process.env.REDIS_PORT}`);
-  });
-};
-
-startServer();
-
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-  console.log('SIGTERM received, closing connections...');
-  await primaryPool.end();
-  await replicaPool.end();
-  if (redisClient) await redisClient.quit();
-  process.exit(0);
-});
+start();

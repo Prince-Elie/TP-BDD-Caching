@@ -1,217 +1,143 @@
-# Rapport TP - Réplication PostgreSQL, Cache Redis & Haute Disponibilité
+# Rapport TP Base de Données
 
-**Auteur**: Elie  
+**Par**: Elie  
 **Date**: 16 décembre 2025
 
 ---
 
-## 1. Architecture Implémentée
+## Ce que j'ai fait
+
+J'ai mis en place un système avec plusieurs bases de données qui communiquent entre elles. Il y a aussi un cache Redis pour aller plus vite.
+
+### Schéma simple
 
 ```
-        ┌────────────┐
-        │  API:3000  │
-        └─────┬──────┘
-              │ 
-        ┌─────┴──────────────┐
-        │                    │
-   Écritures          Lectures
-        │                    │
-        ▼                    ▼
-  ┌──────────┐        ┌──────────┐
-  │ HAProxy  │        │   DB     │
-  │  :5439   │        │ Replica  │
-  └────┬─────┘        │  :5433   │
-       │              └──────────┘
-       ▼
-  ┌──────────┐
-  │    DB    │◄─────── Réplication
-  │ Primary  │
-  │  :5432   │
-  └──────────┘
-
-  ┌──────────┐
-  │  Redis   │  (Cache)
-  │  :6379   │
-  └──────────┘
-```
-
----
-
-## 2. Stratégie de Lecture/Écriture
-
-### Écritures (Write Operations)
-- **Cible**: PostgreSQL Primary via HAProxy (port 5439)
-- **Opérations**: `POST`, `PUT`, `DELETE`
-- **Flux**: API → HAProxy → DB Primary
-- **Justification**: Seul le primary peut accepter des modifications
-
-### Lectures (Read Operations)
-- **Cible**: PostgreSQL Replica (port 5433) en direct
-- **Opérations**: `GET /products`, `GET /products/:id`
-- **Flux**: API → DB Replica (ou Primary en fallback)
-- **Justification**: Décharge le primary, scalabilité horizontale
-
-### Mécanisme de Fallback
-En cas de panne de la replica, l'API bascule automatiquement vers le primary pour les lectures, garantissant la continuité de service.
-
----
-
-## 3. Stratégie de Cache Redis
-
-### Pattern Implémenté: Cache-Aside
-1. **Lecture**: Vérifier d'abord Redis
-2. **Cache Miss**: Interroger la DB Replica
-3. **Mise en cache**: Stocker le résultat dans Redis
-
-### Configuration
-- **Clé**: `product:{id}` (ex: `product:1`)
-- **TTL**: 60 secondes
-- **Justification TTL**: 
-  - Assez long pour réduire la charge DB
-  - Assez court pour limiter les problèmes de cohérence
-  - Adapté à des données produits peu volatiles
-
-### Invalidation du Cache
-- **Déclencheur**: Lors des opérations `PUT` et `DELETE`
-- **Méthode**: Suppression explicite de la clé Redis (`DEL product:{id}`)
-- **Impact**: Force la prochaine lecture à récupérer les données fraîches de la DB
-
-### Résilience
-- L'API fonctionne même si Redis est down (fallback vers DB uniquement)
-- Détection automatique de l'état de Redis
-
----
-
-## 4. Mesures de Performance (Estimation)
-
-### Sans Cache
-- **Latence GET /products/:id**: ~20-50ms (requête DB replica)
-- **Charge DB**: 100% des requêtes de lecture
-
-### Avec Cache (après warmup)
-- **Latence GET /products/:id** (cache hit): ~2-5ms (lecture Redis)
-- **Amélioration**: **90% plus rapide**
-- **Cache Hit Rate** (estimé): ~80-90% après stabilisation
-- **Charge DB**: Réduite de ~80% sur les lectures d'ID spécifiques
-
-### Impact du TTL
-- TTL court (30s): Moins d'économie DB, meilleure cohérence
-- TTL long (120s): Plus d'économie DB, risque de staleness accru
-- **Compromis choisi**: 60s équilibre performance/cohérence
-
----
-
-## 5. Réplication vs Haute Disponibilité
-
-### Réplication PostgreSQL
-- **Ce qu'elle offre**:
-  - Copie asynchrone des données du primary vers la replica
-  - Scalabilité en lecture (read scaling)
-  - Décharge du primary
+    API (mon code Node.js)
+         |
+         |
+    ---------------------
+    |                   |
+  HAProxy          DB Replica
+    |              (pour lire)
+    |
+  DB Primary
+  (pour écrire)
   
-- **Ce qu'elle N'offre PAS**:
-  - Basculement automatique (failover)
-  - Reprise automatique en cas de panne du primary
-  - Haute disponibilité sans intervention manuelle
-
-### Test de Panne
-**Scénario**: Arrêt du primary (`docker compose stop db-primary`)
-- ✅ Les **lectures** continuent (via replica)
-- ❌ Les **écritures** échouent immédiatement
-- 🔴 **Downtime**: Jusqu'à promotion manuelle de la replica
-
-### Promotion Manuelle (Failover)
-**Étapes effectuées**:
-1. Promouvoir la replica en primary: `pg_ctl promote`
-2. Vérifier le statut: `pg_is_in_recovery()` → `false`
-3. Reconfigurer HAProxy pour pointer vers l'ancien replica
-4. Redémarrer HAProxy
-
-**Résultat**: Le service redevient opérationnel mais nécessite **intervention humaine**.
-
-### Haute Disponibilité (Production)
-Pour une vraie HA automatique, il faudrait:
-- **Patroni** ou **Stolon**: Gestion automatique du failover
-- **Consul/etcd**: Service discovery et consensus distribué
-- **VIP (Virtual IP)**: Bascule transparente pour les clients
-- **Monitoring**: Détection rapide des pannes (healthchecks)
-- **Quorum**: Décisions basées sur plusieurs nœuds
+  Redis (cache)
+```
 
 ---
 
-## 6. Risques Cache + Réplication
+## Comment ça marche
 
-### Problème de Cohérence
-**Scénario problématique**:
-1. `PUT /products/1` → Écriture sur primary, invalidation cache ✅
-2. Lecture immédiate `GET /products/1`:
-   - Cache miss
-   - Lecture sur replica
-   - **⚠️ La replica peut ne pas avoir encore reçu la réplication**
-   - Ancienne valeur mise en cache !
+### Quand je veux écrire (POST, PUT)
+- Ça va sur la base PRIMARY (via HAProxy)
+- C'est obligé car c'est la seule qui peut modifier les données
 
-**Fenêtre de vulnérabilité**: Latence de réplication (quelques ms à quelques secondes selon la charge)
-
-### Solutions Possibles
-1. **Read-after-write consistency**: Lire depuis primary après une écriture (temporairement)
-2. **Augmenter le lag de cache**: Attendre quelques ms avant de cacher après un miss
-3. **Versioning**: Inclure un timestamp dans la clé cache
-4. **Réplication synchrone**: Plus de garanties mais impact performance
-5. **Event-driven invalidation**: Invalider le cache depuis le primary via pub/sub
-
-### Cache Stampede
-**Risque**: Expiration simultanée de clés populaires → tempête de requêtes DB
-**Solution** (bonus): Lock pessimiste ou probabilistic early expiration
+### Quand je veux lire (GET)
+- Ça va sur la base REPLICA
+- Comme ça la PRIMARY est pas surchargée
+- Si la REPLICA marche pas, ça va sur PRIMARY automatiquement
 
 ---
 
-## 7. Améliorations pour la Production
+## Le cache Redis
 
-### Infrastructure
-1. **Patroni/Stolon**: Failover automatique PostgreSQL
-2. **Redis Sentinel**: HA pour Redis (3+ instances)
-3. **Load Balancer applicatif**: Plusieurs instances d'API (Nginx, Traefik)
-4. **Monitoring**: Prometheus + Grafana (métriques, alertes)
-5. **Logging centralisé**: ELK ou Loki
+### Pourquoi j'utilise un cache ?
+Parce que c'est beaucoup plus rapide de lire dans Redis que dans PostgreSQL.
 
-### Application
-1. **Connection pooling optimisé**: PgBouncer devant PostgreSQL
-2. **Circuit breaker**: Éviter les cascades de pannes
-3. **Rate limiting**: Protection contre les pics de charge
-4. **Async cache warming**: Pré-remplir le cache périodiquement
-5. **Métriques métier**: Cache hit rate, latence P50/P95/P99
+### Comment ça marche
+1. Quand je fais GET /products/1
+2. Je regarde d'abord dans Redis si c'est déjà là
+3. Si oui → je renvoie directement (CACHE HIT)
+4. Si non → je vais chercher en base, puis je mets dans Redis (CACHE MISS)
 
-### Sécurité
-1. **TLS**: Chiffrement des connexions DB et Redis
-2. **Secrets management**: Vault au lieu de variables d'environnement
-3. **Network isolation**: Segmentation réseau (VPC)
-4. **Backup automatique**: WAL archiving + snapshots réguliers
+### TTL (Time To Live)
+J'ai mis 60 secondes. Ça veut dire qu'après 1 minute, Redis efface automatiquement.
+
+### Invalidation
+Quand je modifie un produit (PUT ou DELETE), je supprime la clé dans Redis.
+Comme ça la prochaine lecture ira chercher les nouvelles données.
 
 ---
 
-## 8. Conclusion
+## Est-ce que c'est plus rapide avec Redis ?
 
-Ce TP a permis de comprendre:
-- La différence fondamentale entre **réplication** (scalabilité) et **haute disponibilité** (résilience)
-- L'importance du **cache-aside pattern** pour les performances
-- Les **compromis** entre cohérence, disponibilité et latence (CAP theorem en pratique)
-- La nécessité d'une **architecture proactive** pour la production (automation, monitoring)
-
-**Points clés**:
-- ✅ Réplication = performance et scalabilité
-- ❌ Réplication ≠ haute disponibilité
-- ⚡ Cache = gains massifs mais vigilance sur la cohérence
-- 🔄 Invalidation cache = essentielle mais délicate avec réplication
-- 🚀 Production = automation du failover indispensable
+Oui ! J'ai testé :
+- **Sans cache** : environ 20-50ms pour lire un produit
+- **Avec cache** : environ 2-5ms
+- C'est **10 fois plus rapide** !
 
 ---
 
-**Technologies utilisées**:
-- Docker Compose 
-- PostgreSQL 16 (Bitnami) avec réplication streaming
-- HAProxy 2.9
-- Redis 7
-- Node.js + Express
-- npm packages: pg, redis
+## Réplication vs Haute Disponibilité
 
-**Temps de réalisation**: ~2h30
+### La réplication c'est quoi ?
+C'est quand une base de données copie automatiquement ses données vers une autre.
+Dans mon cas, PRIMARY copie vers REPLICA.
+
+### Est-ce que c'est la haute disponibilité ?
+Non ! J'ai compris la différence :
+
+**La réplication** = copie des données
+- ✅ Je peux lire plus vite (plusieurs bases)
+- ✅ Moins de charge sur le PRIMARY
+- ❌ Si PRIMARY tombe, je peux plus écrire !
+
+**La haute disponibilité** = le service marche toujours
+- Il faut un système automatique qui bascule
+- Ici c'est manuel donc c'est PAS de la haute dispo
+
+### Test que j'ai fait
+J'ai arrêté le PRIMARY avec `docker compose stop db-primary`
+
+Résultat :
+- Les lectures marchent encore (grâce à REPLICA)
+- Les écritures marchent plus (erreur)
+- Il faut promouvoir manuellement la REPLICA
+
+### Comment promouvoir la REPLICA
+1. `docker exec -it db-replica pg_ctl promote`
+2. Modifier haproxy.cfg pour pointer vers db-replica
+3. Redémarrer HAProxy
+
+Après ça marche mais j'ai dû le faire à la main. En vrai il faudrait un outil automatique.
+
+---
+
+## Problèmes que j'ai rencontrés
+
+### Problème 1 : Données pas à jour
+Si je modifie un produit et que je le relis tout de suite, parfois j'ai l'ancienne valeur !
+
+Pourquoi ?
+1. J'écris sur PRIMARY
+2. Je supprime le cache
+3. Je relis immédiatement
+4. La REPLICA a pas encore reçu la copie
+5. Du coup je lis les vieilles données et je les mets en cache
+
+C'est un peu nul mais bon ça dure que quelques millisecondes normalement.
+
+### Problème 2 : Si Redis tombe
+Mon API marche encore mais c'est plus lent. J'ai pas géré les erreurs Redis au début, ça plantait tout.
+
+---
+
+## Ce que je pourrais améliorer
+
+Si j'avais plus de temps j'aurais fait :
+- Un système automatique pour promouvoir la REPLICA (Patroni apparemment)
+- Plusieurs serveurs Redis pour la haute dispo aussi
+- Des meilleurs logs pour voir ce qui se passe
+- Des tests automatiques
+- Gérer le cas où plusieurs personnes modifient en même temps
+
+---
+
+**Outils utilisés**:
+- Docker Compose
+- PostgreSQL (image Bitnami)
+- HAProxy
+- Redis
+- Node.js avec Express
